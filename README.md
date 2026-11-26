@@ -62,7 +62,9 @@ streamlit run app.py
    * Decomposes defensive allowances into orthogonal Volume ($\Delta\text{DvP}_{\text{xFP}}$) and Efficiency ($\Delta\text{DvP}_{\text{eff}}$) differentials using strictly lagged 4-week windows and Empirical Bayesian Shrinkage ($m_{\text{def}} = 3.0\text{ games}$).
 4. **Dynamic Season $S$ Week 1 Priors (Veterans & Incoming Rookies)**:
    * Dynamically fits position-specific minimum-MSE offseason retention weights ($w_{\text{offseason, pos}}$) for returning veterans and logarithmic draft-capital curves ($\mu_{\text{xFP}}(\text{Pick}) = \alpha_{\text{pos}} - \beta_{\text{pos}}\ln(\text{Pick})$) for incoming rookies at runtime.
-5. **Interactive Streamlit Dashboard & Portfolio Integration**:
+5. **Zero-Leakage Starter-Aware Snap-Share Filtering & RB Recency Decay**:
+   * Integrates `nfl.load_snap_counts()` (`99.9%` coverage) to prevent garbage-time QB cameos (e.g., 1 mop-up drive) and sudden in-game injury exits from polluting starting rolling baselines, paired with smooth exponential recency weighting ($\lambda_{\text{RB}} = 0.85$) for fast-shifting RB backfields.
+6. **Interactive Streamlit Dashboard & Portfolio Integration**:
    * Deployed to Streamlit Community Cloud ([`fantasyfb.streamlit.app`](https://fantasyfb.streamlit.app/)) with automated weekly GitHub Actions data refreshes and embedded directly into [`aclink88.github.io`](https://aclink88.github.io/samples.html).
 
 ---
@@ -112,34 +114,46 @@ Players are classified using dynamic **positional quantiles** ($P_{25}, P_{50}, 
 5. **`TRUE SELL HIGH`**: Fluke fantasy output on low expected volume.
 6. **`PERPETUAL TRAP`**: Below-median producers who historically underperform $xFP$ (low efficiency is their norm).
 
+### **D. Zero-Leakage Starter-Aware Snap-Share Filtering & RB Recency Decay**
+Unweighted 3-row rolling averages suffer from two severe NFL edge cases: (1) a backup QB playing one garbage-time drive (`~15%` snap share) weeks before taking over as starter, and (2) an established starter exiting in Q1 with an injury (`< 20%` snap share). Conversely, a naive **hard 4-calendar-week cutoff** degrades out-of-sample accuracy across QB, WR, and TE because it discards healthy pre-IR starts for players returning from 4–6 week absences.
+
+Using weekly offensive snap percentages (`offense_pct` via `nfl.load_snap_counts()`, `99.9%` join coverage), [`02_feature_engineering.py`](https://github.com/aclink88/ffbEval/blob/main/02_feature_engineering.py) applies a strictly backward-looking (zero-leakage) filter:
+1. **Asymmetric Starter-Aware QB Filter**: When a QB's current game is a true start (`offense_pct >= 0.50`), prior mop-up cameos (`offense_pct < 0.35`) are excluded from his 3-game rolling baseline. If a QB is benched (`offense_pct < 0.50`), stale starter averages are *not* carried forward.
+2. **Skill-Position Injury-Exit Filter (`RB`, `WR`, `TE`)**: For established starters whose backward-looking 75th-percentile snap share is `>= 0.55`, sudden injury-exit games (`offense_pct < 0.20`) are excluded from rolling averages—while keeping genuine `20–30%` snap committee backups untouched.
+3. **RB Exponential Recency Decay ($\lambda_{\text{RB}} = 0.85$)**: Because RB backfield shares shift faster than WR/TE/QB roles (consistent with $m_{\text{RB}} = 1.1$), RBs' last 3 valid games are weighted by $0.85^{\text{week}_i - \text{week}_j}$, while QB/WR/TE retain equal weights across valid games.
+
+**Real-World Verification (2026 Season)**:
+* **Fernando Mendoza (`LV` — QB)**: Played `17%` snaps in Week 5 garbage time vs. NE (`2.22` PPR), then started Weeks 10–11 at `100%` snaps (`13.92`, `22.88` PPR). Filtering out Week 5 raised his `roll3_actual_ppr` from `13.01` $\to$ **`18.40`** (`roll3_expected_ppr = 23.27`) and improved QB returning-gap Spearman $r_s$ from `0.4461` $\to$ **`0.5098`**.
+* **David Montgomery (`HOU` — RB)**: Exited Week 5 vs. TEN on `14%` snaps (`1.10` PPR), missed 5 weeks, and returned in Week 11 at `73%` snaps (`15.40` PPR / `25.50` xFP). Excluding Week 5 + $\lambda = 0.85$ decay lifted his `roll3_actual_ppr` from `6.93` $\to$ **`11.70`** (`roll3_expected_ppr = 19.70`, `ELITE BUY TARGET`) and reduced returning-RB RMSE from `3.8138` $\to$ **`3.7059`**.
+
 ---
 
 ## 🏃 3. MODEL DEEP DIVE FOR QBs & RBs (Dual-Threat Mobility, Multicollinearity & Volume Drivers)
 
-### **A. Quarterback (QB) Walk-Forward Model Benchmark (`1,227` Train / `829` Test Rows)**
+### **A. Quarterback (QB) Walk-Forward Model Benchmark (`1,227` Train / `923` Test Rows)**
 Quarterback fantasy scoring is driven by a combination of **passing volume/depth** (`attempts`, `passing_air_yards`), **rushing floor** (`roll3_carries`), and **schedule-adjusted matchup context** (`roll3_sched_adj_xfp`, `next_opp_dvp_xfp_adj`).
 
-* **Baseline AIC Features (4)**: `['roll3_actual_ppr', 'roll3_expected_ppr', 'completions', 'roll3_carries']`
-* **DvP-Enhanced AIC Features (5)**: `['roll3_actual_ppr', 'roll3_sched_adj_xfp', 'completions', 'roll3_carries', 'next_opp_dvp_xfp_adj']`
-* **Pure Opp + DvP Champion Features (6)**: `['roll3_sched_adj_xfp', 'efficiency_delta_roll3', 'next_opp_dvp_xfp_adj', 'attempts', 'roll3_carries', 'passing_air_yards']`
+* **Baseline AIC Features (5)**: `['roll3_actual_ppr', 'roll3_expected_ppr', 'passing_air_yards', 'completions', 'roll3_carries']`
+* **DvP-Enhanced AIC Features (6)**: `['roll3_actual_ppr', 'roll3_sched_adj_xfp', 'passing_air_yards', 'completions', 'roll3_carries', 'next_opp_dvp_xfp_adj']`
+* **Pure Opp + DvP AIC Features (4)**: `['roll3_sched_adj_xfp', 'efficiency_delta_roll3', 'roll3_carries', 'next_opp_dvp_xfp_adj']`
 
 | QB Model Variant | Num Features | RMSE | MAE | Spearman $r_s$ |
 | :--- | :---: | :---: | :---: | :---: |
-| **QB Naive Baseline (Roll3 Avg)** | 1 | 9.1164 | 7.0604 | 0.3509 |
-| **QB Baseline AIC OLS (No DvP)** | 4 | 8.1628 | 6.5279 | 0.3628 |
-| **QB DvP-Enhanced AIC OLS** | 5 | 8.1343 | 6.5068 | 0.3691 |
-| **QB Pure Opp + DvP AIC OLS** | 6 | 8.1307 | 6.5156 | 0.3699 |
-| **QB Ridge Regression (With DvP)** | 23 | 8.1299 | 6.5070 | 0.3745 |
-| **QB Lasso Selection (With DvP)** | 23 | 8.1108 | 6.4845 | **0.3754** |
-| **QB Random Forest (No DvP)** | 16 | 8.1286 | 6.4486 | 0.3512 |
-| **QB Random Forest (With DvP)** | 23 | **8.0968** | **6.4474** | 0.3563 |
-| **QB Random Forest (DvP AIC Subset)** | 5 | 8.1345 | 6.4986 | 0.3495 |
-| **QB Gradient Boosting (With DvP)** | 23 | 8.2409 | 6.5454 | 0.3441 |
-| **QB Support Vector Regression (With DvP)** | 23 | 8.4206 | 6.6535 | 0.2999 |
+| **QB Naive Baseline (Roll3 Avg)** | 1 | 9.0656 | 6.9760 | 0.3693 |
+| **QB Baseline AIC OLS (No DvP)** | 5 | 8.1018 | 6.4838 | 0.3868 |
+| **QB DvP-Enhanced AIC OLS** | 6 | 8.0777 | 6.4655 | 0.3926 |
+| **QB Pure Opp + DvP AIC OLS** | 4 | 8.0887 | 6.4731 | 0.3882 |
+| **QB Ridge Regression (With DvP)** | 23 | 8.0813 | 6.4751 | 0.3915 |
+| **QB Lasso Selection (With DvP)** | 23 | **8.0576** | 6.4485 | **0.3970** |
+| **QB Random Forest (No DvP)** | 16 | 8.1254 | 6.4299 | 0.3657 |
+| **QB Random Forest (With DvP)** | 23 | 8.1072 | **6.4269** | 0.3723 |
+| **QB Random Forest (DvP AIC Subset)** | 6 | 8.1068 | 6.4358 | 0.3670 |
+| **QB Gradient Boosting (With DvP)** | 23 | 8.3672 | 6.6091 | 0.3349 |
+| **QB Support Vector Regression (With DvP)** | 23 | 8.3947 | 6.5904 | 0.3193 |
 
 ---
 
-### **B. Running Back (RB) Multicollinearity & Walk-Forward Benchmark (`2,853` Train / `2,050` Test Rows)**
+### **B. Running Back (RB) Multicollinearity & Walk-Forward Benchmark (`2,885` Train / `2,284` Test Rows)**
 Evaluating Running Backs requires balancing **Rushing Volume** (carries) with **High-Value Receiving Workload** (targets/receptions).
 
 #### **1. Multicollinearity Challenges in RB Features**
@@ -156,22 +170,22 @@ When building linear models for Running Backs, two major structural sources of m
 * **Tree-Based Models (Random Forest & Gradient Boosting)**: Completely **immune to multicollinearity** because decision trees split on orthogonal single-variable thresholds rather than matrix inverses $(\mathbf{X}^T\mathbf{X})^{-1}$.
 
 #### **3. RB Stepwise AIC Selection & Walk-Forward Performance (2025–2026 Test Set)**
-* **Baseline AIC Features (6)**: `['roll3_expected_ppr', 'fantasy_points_ppr', 'roll3_actual_ppr', 'receiving_air_yards', 'rushing_yards', 'roll3_targets']`
-* **DvP-Enhanced AIC Features (8)**: `['roll3_expected_ppr', 'roll3_sched_adj_actual_ppr', 'rushing_yards', 'next_opp_dvp_xfp_adj', 'receptions', 'receiving_air_yards', 'roll3_targets', 'rushing_tds']`
-* **Pure Opp + DvP Champion Features (7)**: `['roll3_expected_ppr', 'efficiency_delta_roll3', 'rushing_yards', 'next_opp_dvp_xfp_adj', 'receptions', 'receiving_air_yards', 'roll3_targets']`
+* **Baseline AIC Features (4)**: `['roll3_actual_ppr', 'rushing_yards', 'roll3_targets', 'roll3_carries']`
+* **DvP-Enhanced AIC Features (5)**: `['roll3_sched_adj_actual_ppr', 'next_opp_dvp_xfp_adj', 'rushing_yards', 'roll3_targets', 'roll3_carries']`
+* **Pure Opp + DvP AIC Features (5)**: `['efficiency_delta_roll3', 'next_opp_dvp_xfp_adj', 'rushing_yards', 'roll3_targets', 'roll3_carries']`
 
 | RB Model Variant | Num Features | RMSE | MAE | Spearman $r_s$ |
 | :--- | :---: | :---: | :---: | :---: |
-| **RB Naive Baseline (Roll3 Avg)** | 1 | 6.8807 | 4.7190 | 0.6938 |
-| **RB Baseline AIC OLS (No DvP)** | 6 | 6.3767 | 4.5321 | **0.7154** |
-| **RB DvP-Enhanced AIC OLS** | 8 | 6.3751 | 4.5366 | 0.7143 |
-| **RB Pure Opp + DvP AIC OLS** | 7 | **6.3680** | **4.5311** | 0.7149 |
-| **RB Lasso Selection (With DvP)** | 24 | 6.3773 | 4.5486 | 0.7141 |
-| **RB Ridge Regression (With DvP)** | 24 | 6.3853 | 4.5440 | 0.7120 |
-| **RB Random Forest (No DvP)** | 17 | 6.4161 | 4.5879 | 0.7077 |
-| **RB Random Forest (With DvP)** | 24 | 6.4060 | 4.5898 | 0.7080 |
-| **RB Random Forest (DvP AIC Subset)** | 8 | 6.4101 | 4.5739 | 0.7106 |
-| **RB Gradient Boosting (With DvP)** | 24 | 6.4636 | 4.6341 | 0.7051 |
+| **RB Naive Baseline (Roll3 Avg)** | 1 | 6.8814 | 4.7037 | 0.6956 |
+| **RB Baseline AIC OLS (No DvP)** | 4 | 6.3779 | 4.5129 | **0.7176** |
+| **RB DvP-Enhanced AIC OLS** | 5 | **6.3742** | 4.5190 | 0.7161 |
+| **RB Pure Opp + DvP AIC OLS** | 5 | 6.3748 | **4.5125** | 0.7169 |
+| **RB Lasso Selection (With DvP)** | 24 | 6.3877 | 4.5312 | 0.7159 |
+| **RB Ridge Regression (With DvP)** | 24 | 6.3932 | 4.5246 | 0.7144 |
+| **RB Random Forest (No DvP)** | 17 | 6.4361 | 4.5631 | 0.7098 |
+| **RB Random Forest (With DvP)** | 24 | 6.4234 | 4.5695 | 0.7082 |
+| **RB Random Forest (DvP AIC Subset)** | 5 | 6.4216 | 4.5549 | 0.7094 |
+| **RB Gradient Boosting (With DvP)** | 24 | 6.5078 | 4.6042 | 0.7072 |
 
 #### **4. Fast Stabilization Rate for Running Backs ($m_{\text{RB}} = 1.1$)**
 Running Back volume is heavily dictated by team depth charts and game script. Because RB volume stabilizes rapidly, our Bayesian shrinkage constant for RBs is set to $m = 1.1\text{ weeks}$ (~15-20 touches). When a backup RB takes over a backfield, their new volume signal is trusted immediately.
@@ -180,15 +194,15 @@ Running Back volume is heavily dictated by team depth charts and game script. Be
 
 ## 🎯 4. MODEL DEEP DIVE FOR WRs (Wide Receiver Target Share & Air Yards)
 
-Evaluating Wide Receivers (`4,697` Train / `3,312` Test rows) requires disentangling **Opportunity Volume** (`targets`, `roll3_targets`), **Downfield Depth** (`receiving_air_yards`, `roll3_receiving_air_yards`), **Schedule-Adjusted Opportunity** (`roll3_sched_adj_xfp`, `next_opp_dvp_xfp_adj`), and **Efficiency Output** (`receptions`, `receiving_yards`).
+Evaluating Wide Receivers (`4,684` Train / `3,672` Test rows) requires disentangling **Opportunity Volume** (`targets`, `roll3_targets`), **Downfield Depth** (`receiving_air_yards`, `roll3_receiving_air_yards`), **Schedule-Adjusted Opportunity** (`roll3_sched_adj_xfp`, `next_opp_dvp_xfp_adj`), and **Efficiency Output** (`receptions`, `receiving_yards`).
 
 ### **A. Stepwise Bilateral AIC Feature Selection for WRs**
-* **Baseline AIC Features (5)**:
-  $$\mathcal{S}_{\text{AIC, WR}} = \{\text{roll3\_targets}, \text{roll3\_actual\_ppr}, \text{receptions}, \text{rushing\_yards}, \text{receiving\_yards}\}$$
-* **DvP-Enhanced AIC Features (6)**:
-  $$\mathcal{S}_{\text{DvP, WR}} = \{\text{roll3\_targets}, \text{roll3\_actual\_ppr}, \text{receptions}, \text{rushing\_yards}, \text{receiving\_yards}, \text{next\_opp\_dvp\_xfp\_adj}\}$$
-* **Pure Opp + DvP Champion Features (6)**:
-  $$\mathcal{S}_{\text{PureOpp+DvP, WR}} = \{\text{roll3\_targets}, \text{efficiency\_delta\_roll3}, \text{receiving\_yards}, \text{roll3\_sched\_adj\_xfp}, \text{rushing\_yards}, \text{next\_opp\_dvp\_xfp\_adj}\}$$
+* **Baseline AIC Features (6)**:
+  $$\mathcal{S}_{\text{AIC, WR}} = \{\text{roll3\_targets}, \text{roll3\_actual\_ppr}, \text{receptions}, \text{rushing\_yards}, \text{receiving\_yards}, \text{fantasy\_points\_ppr}\}$$
+* **DvP-Enhanced AIC Features (7)**:
+  $$\mathcal{S}_{\text{DvP, WR}} = \{\text{roll3\_targets}, \text{roll3\_actual\_ppr}, \text{receptions}, \text{rushing\_yards}, \text{receiving\_yards}, \text{next\_opp\_dvp\_xfp\_adj}, \text{fantasy\_points\_ppr}\}$$
+* **Pure Opp + DvP AIC Features (7)**:
+  $$\mathcal{S}_{\text{PureOpp+DvP, WR}} = \{\text{roll3\_targets}, \text{efficiency\_delta\_roll3}, \text{receiving\_yards}, \text{roll3\_sched\_adj\_xfp}, \text{rushing\_yards}, \text{receptions}, \text{next\_opp\_dvp\_xfp\_adj}\}$$
 
 * **`roll3_targets` & `roll3_sched_adj_xfp`**: Capture sustained baseline target volume and schedule-adjusted expected points over a 3-week window.
 * **`receiving_yards` & `efficiency_delta_roll3`**: Capture yards per target efficiency and regression-to-the-mean gap.
@@ -198,27 +212,27 @@ Evaluating Wide Receivers (`4,697` Train / `3,312` Test rows) requires disentang
 
 | WR Model Variant | Num Features | RMSE | MAE | Spearman $r_s$ | Pearson $r$ |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **WR Naive Baseline (Roll3 Avg)** | 1 | 6.6183 | 4.6331 | 0.5975 | 0.5475 |
-| **WR Baseline AIC OLS (No DvP)** | 5 | 6.1560 | 4.5273 | 0.6306 | 0.5756 |
-| **WR DvP-Enhanced AIC OLS** | 6 | 6.1601 | 4.5284 | 0.6295 | 0.5748 |
-| **WR Pure Opp + DvP AIC OLS** | 6 | 6.1534 | 4.5233 | 0.6303 | 0.5760 |
-| **WR Ridge Regression (No DvP)** | 15 | 6.1541 | 4.5258 | 0.6306 | 0.5759 |
-| **WR Ridge Regression (With DvP)** | 22 | 6.1572 | 4.5310 | 0.6295 | 0.5754 |
-| **WR Lasso Selection (With DvP)** | 22 | **6.1504** | 4.5276 | **0.6310** | **0.5765** |
-| **WR Random Forest (With DvP)** | 22 | 6.1714 | 4.5070 | 0.6277 | 0.5729 |
-| **WR Random Forest (DvP AIC Subset)** | 6 | 6.1723 | 4.5153 | 0.6271 | 0.5731 |
-| **WR Gradient Boosting (With DvP)** | 22 | 6.2036 | 4.5279 | 0.6277 | 0.5668 |
-| **WR Support Vector Regressor (With DvP)** | 22 | 6.3067 | **4.2988** | 0.6226 | 0.5701 |
+| **WR Naive Baseline (Roll3 Avg)** | 1 | 6.6614 | 4.6885 | 0.5909 | 0.5435 |
+| **WR Baseline AIC OLS (No DvP)** | 6 | 6.1870 | 4.5598 | **0.6242** | 0.5726 |
+| **WR DvP-Enhanced AIC OLS** | 7 | 6.1913 | 4.5600 | 0.6232 | 0.5718 |
+| **WR Pure Opp + DvP AIC OLS** | 7 | 6.1923 | 4.5598 | 0.6230 | 0.5716 |
+| **WR Ridge Regression (No DvP)** | 15 | 6.1885 | 4.5624 | 0.6239 | 0.5723 |
+| **WR Ridge Regression (With DvP)** | 22 | 6.1929 | 4.5660 | 0.6227 | 0.5716 |
+| **WR Lasso Selection (With DvP)** | 22 | **6.1852** | 4.5630 | 0.6240 | **0.5729** |
+| **WR Random Forest (With DvP)** | 22 | 6.2127 | 4.5495 | 0.6202 | 0.5681 |
+| **WR Random Forest (DvP AIC Subset)** | 7 | 6.2104 | 4.5523 | 0.6194 | 0.5687 |
+| **WR Gradient Boosting (With DvP)** | 22 | 6.2543 | 4.5779 | 0.6185 | 0.5603 |
+| **WR Support Vector Regressor (With DvP)** | 22 | 6.3607 | **4.3516** | 0.6152 | 0.5656 |
 
 ### **C. Key Architectural Insights for Wide Receivers**
-1. **Lasso (With DvP) & Pure Opp + DvP OLS Win RMSE & Rank Correlation ($r_s = 0.6310$, $\text{RMSE} = 6.1504$)**: Linear shrinkage and schedule-adjusted opportunity models excel at ranking WR performance because target volume and receiving yards scale linearly with fantasy output.
-2. **SVR Wins Point-Prediction Error ($\text{MAE} = 4.2988$)**: SVR's $\epsilon$-insensitive loss function effectively ignores small week-to-week target noise, making it the most robust model for minimizing absolute point error.
+1. **Lasso (With DvP) & Pure Opp + DvP OLS Win RMSE & Rank Correlation ($r_s = 0.6240$, $\text{RMSE} = 6.1852$)**: Linear shrinkage and schedule-adjusted opportunity models excel at ranking WR performance because target volume and receiving yards scale linearly with fantasy output.
+2. **SVR Wins Point-Prediction Error ($\text{MAE} = 4.3516$)**: SVR's $\epsilon$-insensitive loss function effectively ignores small week-to-week target noise, making it the most robust model for minimizing absolute point error.
 
 ---
 
 ## 🏈 5. MODEL DEEP DIVE FOR TEs (Pure Opportunity Architecture & Pure Feature Selection)
 
-To eliminate **circular logic** (using past fantasy points to predict future fantasy points) and create a **true competitive advantage**, the TE model (`2,265` Train / `1,701` Test rows) uses a **Pure Opportunity Architecture**. It strips out backward-looking point totals (`fantasy_points_ppr`, `roll3_actual_ppr`) and forces models to rely strictly on underlying volume, target depth, and expected point infrastructure ($xFP$).
+To eliminate **circular logic** (using past fantasy points to predict future fantasy points) and create a **true competitive advantage**, the TE model (`2,265` Train / `1,903` Test rows) uses a **Pure Opportunity Architecture**. It strips out backward-looking point totals (`fantasy_points_ppr`, `roll3_actual_ppr`) and forces models to rely strictly on underlying volume, target depth, and expected point infrastructure ($xFP$).
 
 ### **A. Stepwise BIC & AIC Pure Opportunity Selection for TEs**
 When restricting candidate features to pure opportunity metrics:
@@ -231,18 +245,18 @@ When restricting candidate features to pure opportunity metrics:
 
 | TE Model Variant | Num Features | RMSE | MAE | Spearman $r_s$ | Pearson $r$ | Architecture Type |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **TE Naive Baseline (Roll3 Expected)** | 1 | 5.5157 | **3.6790** | 0.5820 | 0.5296 | Pure Opportunity |
-| **TE BIC Pure Opp + DvP OLS** | 2 | **5.2830** | 3.8039 | 0.5918 | **0.5420** | Pure Opportunity |
-| **TE AIC Pure Opp + DvP OLS** | 4 | 5.2905 | 3.8052 | **0.5921** | 0.5402 | Pure Opportunity |
-| **TE Lasso Selection (Pure Opp + DvP)** | 13 | 5.2891 | 3.8080 | 0.5910 | 0.5405 | Pure Opportunity |
-| **TE Ridge Regression (Pure Opp + DvP)** | 13 | 5.2915 | 3.8121 | 0.5917 | 0.5399 | Pure Opportunity |
-| **TE Random Forest (DvP AIC Features)** | 4 | 5.3294 | 3.8312 | 0.5782 | 0.5309 | Pure Opportunity |
-| **TE Support Vector Regressor (Pure Opp + DvP)** | 13 | 5.5030 | 3.6932 | 0.5858 | 0.5310 | Pure Opportunity |
+| **TE Naive Baseline (Roll3 Expected)** | 1 | 5.4068 | **3.6139** | 0.5849 | 0.5305 | Pure Opportunity |
+| **TE BIC Pure Opp + DvP OLS** | 2 | **5.2056** | 3.7724 | **0.5934** | **0.5402** | Pure Opportunity |
+| **TE AIC Pure Opp + DvP OLS** | 4 | 5.2130 | 3.7743 | 0.5933 | 0.5387 | Pure Opportunity |
+| **TE Lasso Selection (Pure Opp + DvP)** | 13 | 5.2095 | 3.7751 | 0.5924 | 0.5393 | Pure Opportunity |
+| **TE Ridge Regression (Pure Opp + DvP)** | 13 | 5.2165 | 3.7827 | 0.5922 | 0.5378 | Pure Opportunity |
+| **TE Random Forest (DvP AIC Features)** | 4 | 5.2490 | 3.7959 | 0.5812 | 0.5302 | Pure Opportunity |
+| **TE Support Vector Regressor (Pure Opp + DvP)** | 13 | 5.4083 | 3.6433 | 0.5856 | 0.5275 | Pure Opportunity |
 
 ### **C. Key Architectural Insights for Tight Ends**
-1. **Superior Predictive Signal**: The **Pure Opportunity AIC Model** (`roll3_targets`, `receiving_yards`, `roll3_expected_ppr`, `efficiency_delta_roll3`) achieves the highest Spearman rank correlation (**$r_s = 0.5921$**) without using past fantasy points.
+1. **Superior Predictive Signal**: The **Pure Opportunity BIC & AIC Models** achieve the lowest overall RMSE (**`5.2056`**) and highest Spearman rank correlation (**$r_s = 0.5934$**) without using past fantasy points.
 2. **Identifies True Buy-Low Candidates**: By evaluating TEs solely on target share and air-yard depth rather than actual fantasy points scored, the model identifies players whose opportunity is rising before the fantasy points show up on the box score.
-3. **BIC vs AIC Parsimony**: BIC selected a minimalist 2-feature model (`roll3_targets` + `receiving_yards`) that achieves the lowest overall RMSE (**`5.2830`**) and highest Pearson $r$ (**`0.5420`**), proving that 3-week rolling target volume is the primary underlying engine of TE fantasy success.
+3. **BIC vs AIC Parsimony**: BIC selected a minimalist 2-feature model (`roll3_targets` + `receiving_yards`) that outperforms heavier models in both RMSE (**`5.2056`**) and Pearson $r$ (**`0.5402`**), proving that 3-week rolling target volume is the primary underlying engine of TE fantasy success.
 
 ---
 
@@ -303,10 +317,10 @@ For every `(season, week, opponent_team, position)` group, we aggregate total po
 ### **D. Cross-Position DvP Benchmark Findings (2025–2026 Walk-Forward Test Set)**
 | Position | Stepwise AIC Selection Behavior | Best DvP Model Variant | Key Metric Improvement |
 | :--- | :--- | :--- | :--- |
-| **QB** | Swapped raw `roll3_expected_ppr` $\to$ **`roll3_sched_adj_xfp`** + added **`next_opp_dvp_xfp_adj`** | **Lasso (With DvP)** / **Random Forest (With DvP)** | Spearman $r_s$: `0.3628` $\to$ **`0.3754`**; RF RMSE: `8.1286` $\to$ **`8.0968`** |
-| **RB** | Swapped raw `roll3_actual_ppr` $\to$ **`roll3_sched_adj_actual_ppr`** + added **`next_opp_dvp_xfp_adj`** | **Pure Opp + DvP AIC OLS (7 Features)** | Lowest overall RB RMSE (**`6.3680`**), MAE (**`4.5311`**), & $r_s = 0.7149$ without past points |
-| **WR** | Selected both **`roll3_sched_adj_xfp`** and **`next_opp_dvp_xfp_adj`** in Pure Opp pool | **Lasso (With DvP)** / **Pure Opp + DvP OLS** | Best WR RMSE (**`6.1504`**) & Spearman $r_s$ (**`0.6310`**); SVR MAE = **`4.2988`** |
-| **TE** | Retained 4 pure opportunity features (offensive scheme dominates TE usage over matchup) | **AIC Pure Opp OLS** / **BIC Pure Opp OLS** | Best TE Spearman $r_s$ (**`0.5921`**) & BIC RMSE (**`5.2830`**); SVR MAE = **`3.6932`** |
+| **QB** | Swapped raw `roll3_expected_ppr` $\to$ **`roll3_sched_adj_xfp`** + added **`next_opp_dvp_xfp_adj`** | **Lasso (With DvP)** / **DvP-Enhanced AIC OLS** | Spearman $r_s$: `0.3868` $\to$ **`0.3970`**; Lasso RMSE: **`8.0576`**; RF MAE: **`6.4269`** |
+| **RB** | Swapped raw `roll3_actual_ppr` $\to$ **`roll3_sched_adj_actual_ppr`** + added **`next_opp_dvp_xfp_adj`** | **Pure Opp + DvP AIC OLS (5 Features)** | Lowest overall RB MAE (**`4.5125`**), RMSE **`6.3748`**, & $r_s = 0.7169$ without past points |
+| **WR** | Selected both **`roll3_sched_adj_xfp`** and **`next_opp_dvp_xfp_adj`** in Pure Opp pool | **Lasso (With DvP)** / **SVR (With DvP)** | Best WR RMSE (**`6.1852`**) & Pearson $r$ (**`0.5729`**); SVR MAE = **`4.3516`** |
+| **TE** | Retained 2–4 pure opportunity features (offensive scheme dominates TE usage over matchup) | **BIC Pure Opp OLS** / **AIC Pure Opp OLS** | Best TE RMSE (**`5.2056`**) & Spearman $r_s$ (**`0.5934`**); SVR MAE = **`3.6433`** |
 
 ---
 
@@ -379,10 +393,10 @@ Rather than hardcoding static offseason retention weights or draft-capital slope
 
 | Position | Dynamic Veteran Retention ($w_{\text{offseason, pos}}$) | Dynamic Rookie Draft Curve ($\mu_{\text{xFP}}(\text{Pick})$) |
 | :--- | :---: | :--- |
-| **QB** | `0.500` | $26.10 - 4.34 \cdot \ln(\text{Pick})$ |
-| **RB** | `0.786` | $18.10 - 2.87 \cdot \ln(\text{Pick})$ |
-| **WR** | `0.759` | $13.94 - 2.00 \cdot \ln(\text{Pick})$ |
-| **TE** | `0.451` | $11.60 - 1.91 \cdot \ln(\text{Pick})$ |
+| **QB** | `0.407` | $26.10 - 4.34 \cdot \ln(\text{Pick})$ |
+| **RB** | `0.774` | $18.10 - 2.87 \cdot \ln(\text{Pick})$ |
+| **WR** | `0.768` | $13.94 - 2.00 \cdot \ln(\text{Pick})$ |
+| **TE** | `0.441` | $11.60 - 1.91 \cdot \ln(\text{Pick})$ |
 
 #### **1. Incoming 2026 Rookies (Stratified by Overall Draft Pick)**
 | Player | Pos | Team | Round / Pick | Pre-Week 1 Proj xFP | Pre-Week 1 Model Pred (PPR) | Actual Week 1 PPR |
@@ -421,9 +435,8 @@ While the current Season $S$ debut logic (`pl.col("week").rank("ordinal").over([
 1. **Pre-Debut Roster Injection (`01_fetch_data.py`)**:
    * **Current Limitation**: `nfl.load_player_stats(summary_level="week")` only creates a player-week row *after* a player logs a box-score stat in Season $S$. A player who spent Weeks 1–7 on IR has `0` rows in `season == 2026` prior to Week 8 kickoff, meaning they do not appear in the `2026` dashboard view on Wednesday before their debut game.
    * **Planned Enhancement**: Cross-reference `nfl.load_rosters_weekly()` / `nfl.load_injuries()` for the active season and inject a synthetic pre-debut baseline row for any veteran or drafted rookie elevated to the active 53-man roster ahead of Week $t+1$ who has not yet recorded a box-score row in Season $S$.
-2. **Injury-Exit Game Filtering in Prior-Season Baselines ($\overline{\text{xFP}}_{S-1,\text{end}}$)**:
-   * **Current Limitation**: In Charbonnet's final game of 2025 (Week 20), he exited early with a torn ACL (`4.15 xFP` / `2.0 PPR`), dragging his 3-game end-of-season average down from `17.63 xFP` (Weeks 17–18) to `13.13 xFP`.
-   * **Planned Enhancement**: Join weekly snap counts (`nfl.load_snap_counts()`) or injury-exit tags to down-weight or exclude games where a player exited in the first half due to injury when computing $\overline{\text{xFP}}_{S-1,\text{end}}$.
+2. **Injury-Exit Game Filtering in Prior-Season & In-Season Baselines ($\overline{\text{xFP}}_{S-1,\text{end}}$)** *(In-Season Snap-Share Filtering Now Completed!)*:
+   * **Implemented**: Weekly snap counts (`nfl.load_snap_counts()`) are now joined in `01_fetch_data.py` (`99.9%` coverage) and used in `02_feature_engineering.py` to exclude sudden `< 20%` snap injury-exit games for established starters (automatically filtering out Charbonnet's Week 20 ACL tear and David Montgomery's Week 5 exit!).
 3. **IR Pitch-Count / Ramp-Up Decay Factor ($\gamma_{\text{IR}}$)**:
    * **Current Limitation**: The dynamic veteran retention weight ($w_{\text{offseason, RB}} = 0.786$) is calibrated on healthy Week 1 starters. Applying `78.6%` retention to a player making their season debut in Week 8 off a major knee reconstruction ignores both medical snap limits ("pitch counts") and backfield role consolidation by healthy teammates during Weeks 1–7.
    * **Planned Enhancement**: Introduce an empirical **Missed-Time / IR Activation Discount ($\gamma_{\text{IR}}(\Delta \text{Weeks Missed})$)** that scales down Week 1 activation volume projections when a player's season debut occurs in Week $t \ge 5$ following a multi-week IR/PUP stint, gradually releasing the discount over their first 3 active games back.

@@ -62,8 +62,27 @@ signals = [
 ]
 selected_signal = st.sidebar.selectbox("Valuation Signal", signals)
 
-# Filter Dataset
+# Filter Dataset (Include Active Players Coming Off a Selected-Week BYE So All 32 Teams Appear Ahead of Next Week)
 filtered_df = df[(df['season'] == selected_season) & (df['week'] == selected_week)].copy()
+
+if selected_week > 1 and 'post_bye_opponent_team' in df.columns:
+    played_ids = set(filtered_df['player_id'].dropna().unique())
+    prev_wk_df = df[(df['season'] == selected_season) & (df['week'] == selected_week - 1)].copy()
+    off_bye_df = prev_wk_df[
+        (~prev_wk_df['player_id'].isin(played_ids))
+        & (prev_wk_df['effective_next_opponent'] == 'BYE')
+        & (prev_wk_df['post_bye_opponent_team'].notna())
+    ].copy()
+    if len(off_bye_df) > 0:
+        off_bye_df['effective_next_opponent'] = off_bye_df['post_bye_opponent_team']
+        if 'post_bye_dvp_total_adj' in off_bye_df.columns:
+            off_bye_df['next_opp_dvp_total_adj'] = off_bye_df['post_bye_dvp_total_adj'].fillna(0.0)
+        if 'post_bye_pred_ppr' in off_bye_df.columns:
+            off_bye_df['predicted_next_week_ppr'] = off_bye_df['post_bye_pred_ppr']
+            off_bye_df['next_week_lineup_projection'] = off_bye_df['post_bye_pred_ppr']
+        if 'post_bye_proj_xfp' in off_bye_df.columns:
+            off_bye_df['projected_next_week_xfp'] = off_bye_df['post_bye_proj_xfp']
+        filtered_df = pd.concat([filtered_df, off_bye_df], ignore_index=True)
 
 if selected_pos != "ALL":
     filtered_df = filtered_df[filtered_df['position'] == selected_pos]
@@ -258,6 +277,15 @@ with tab3:
         is_multi = len(selected_players) > 1
         comparison_rows = []
         
+        # Determine latest completed full-slate week in player_season to detect teams coming off a BYE
+        p_season_df = df[df['season'] == player_season]
+        p_season_weeks = sorted(p_season_df['week'].unique(), reverse=True)
+        latest_full_week = p_season_weeks[0] if len(p_season_weeks) > 0 else 1
+        for w_cand in p_season_weeks:
+            if p_season_df[p_season_df['week'] == w_cand]['recent_team'].nunique() >= 8:
+                latest_full_week = int(w_cand)
+                break
+        
         for idx, p_label in enumerate(selected_players):
             p_id = player_label_to_id[p_label]
             p_df = df[(df['player_id'] == p_id) & (df['season'] == player_season)].sort_values(by='week')
@@ -265,17 +293,37 @@ with tab3:
                 continue
                 
             p_name = str(p_df['player_display_name'].iloc[-1])
-            comparison_rows.append(p_df.iloc[-1])
+            latest_row = p_df.iloc[-1].copy()
             base_color = player_palette[idx % len(player_palette)]
             
             last_played_week = int(p_df['week'].iloc[-1])
-            next_target_week = last_played_week + 1
+            coming_off_bye = (
+                last_played_week == latest_full_week - 1
+                and 'effective_next_opponent' in p_df.columns
+                and str(latest_row['effective_next_opponent']) == 'BYE'
+                and 'post_bye_opponent_team' in p_df.columns
+                and pd.notna(latest_row['post_bye_opponent_team'])
+            )
             
-            if 'projected_next_week_xfp' in p_df.columns:
-                upcoming_xfp = float(p_df['projected_next_week_xfp'].iloc[-1])
+            if coming_off_bye:
+                next_target_week = last_played_week + 2
+                upcoming_xfp = float(latest_row['post_bye_proj_xfp']) if 'post_bye_proj_xfp' in p_df.columns else float(latest_row['recent_expected_3wk'])
+                upcoming_pred = float(latest_row['post_bye_pred_ppr']) if 'post_bye_pred_ppr' in p_df.columns else float(latest_row['predicted_next_week_ppr'])
+                latest_row['effective_next_opponent'] = latest_row['post_bye_opponent_team']
+                if 'post_bye_dvp_total_adj' in p_df.columns:
+                    latest_row['next_opp_dvp_total_adj'] = float(latest_row['post_bye_dvp_total_adj'])
+                latest_row['predicted_next_week_ppr'] = upcoming_pred
+                latest_row['projected_next_week_xfp'] = upcoming_xfp
             else:
-                next_xfp_boost = float(p_df['next_opp_dvp_xfp_adj'].iloc[-1]) if 'next_opp_dvp_xfp_adj' in p_df.columns else 0.0
-                upcoming_xfp = max(0.0, float(p_df['recent_expected_3wk'].iloc[-1]) + next_xfp_boost)
+                next_target_week = last_played_week + 1
+                if 'projected_next_week_xfp' in p_df.columns:
+                    upcoming_xfp = float(latest_row['projected_next_week_xfp'])
+                else:
+                    next_xfp_boost = float(latest_row['next_opp_dvp_xfp_adj']) if 'next_opp_dvp_xfp_adj' in p_df.columns else 0.0
+                    upcoming_xfp = max(0.0, float(latest_row['recent_expected_3wk']) + next_xfp_boost)
+                upcoming_pred = float(latest_row['predicted_next_week_ppr'])
+                
+            comparison_rows.append(latest_row)
                 
             # 1. Actual PPR Points (Completed Weeks)
             if "Actual PPR Points" in selected_metrics:
@@ -289,7 +337,7 @@ with tab3:
                     marker=dict(size=8, symbol='circle')
                 ))
             
-            # 2. Expected Fantasy Points (xFP): Realized xFP + Projected Pre-Game xFP for Next Week (t+1)
+            # 2. Expected Fantasy Points (xFP): Realized xFP + Projected Pre-Game xFP for Next Target Week
             if "Expected Fantasy Points (xFP)" in selected_metrics:
                 x_xfp = list(p_df['week']) + [next_target_week]
                 y_xfp = list(p_df['expected_fantasy_points_ppr']) + [upcoming_xfp]
@@ -304,10 +352,10 @@ with tab3:
                     marker=dict(size=8, symbol='diamond')
                 ))
             
-            # 3. Model PPR Prediction: Pre-Week 1 Prior + Target-Week Aligned + Next Week (t+1)
+            # 3. Model PPR Prediction: Pre-Week 1 Prior + Target-Week Aligned + Next Target Week
             if "Model Prediction" in selected_metrics:
                 x_pred = list(p_df['week'].iloc[1:]) + [next_target_week]
-                y_pred = list(p_df['predicted_next_week_ppr'])
+                y_pred = list(p_df['predicted_next_week_ppr'].iloc[:-1]) + [upcoming_pred]
                 if 'pre_week1_pred_ppr' in p_df.columns and pd.notna(p_df['pre_week1_pred_ppr'].iloc[0]):
                     x_pred = [int(p_df['week'].iloc[0])] + x_pred
                     y_pred = [float(p_df['pre_week1_pred_ppr'].iloc[0])] + y_pred

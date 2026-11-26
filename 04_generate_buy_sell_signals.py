@@ -146,6 +146,16 @@ def train_and_predict_position_models(df: pd.DataFrame) -> pd.DataFrame:
             lineup_preds = preds
         df.loc[pos_mask, 'next_week_lineup_projection'] = lineup_preds
         
+        # Compute Post-Bye Matchup Projection (week t+2) for teams heading into a week t+1 BYE
+        if 'post_bye_dvp_xfp_adj' in pos_df.columns and 'next_opp_dvp_xfp_adj' in valid_feats:
+            X_pb = pos_df[valid_feats].fillna(0).copy()
+            X_pb['next_opp_dvp_xfp_adj'] = pos_df['post_bye_dvp_xfp_adj'].fillna(0)
+            X_pb_const = sm.add_constant(X_pb, has_constant='add')
+            pb_preds = np.clip(ols_model.predict(X_pb_const), 0.0, None)
+        else:
+            pb_preds = preds
+        df.loc[pos_mask, 'post_bye_pred_ppr'] = pb_preds
+        
         # --- Compute Dynamic Season S First-Game (Week 1) Pre-Game Projections ---
         w_off = w_offseason_map[pos]
         alpha_r, beta_r = rookie_curve_map[pos]
@@ -238,9 +248,11 @@ def generate_signals(df: pd.DataFrame) -> pd.DataFrame:
     else:
         df['recent_expected_3wk'] = df['roll3_expected_ppr']
         
-    # Compute Pre-Game Projected xFP for Next Week (t+1): Schedule-Adjusted 3Wk xFP + Next Opponent DvP xFP Boost
+    # Compute Pre-Game Projected xFP for Next Week (t+1) and Post-Bye Week (t+2)
     next_xfp_boost = df['next_opp_dvp_xfp_adj'] if 'next_opp_dvp_xfp_adj' in df.columns else 0.0
     df['projected_next_week_xfp'] = np.clip(df['recent_expected_3wk'] + next_xfp_boost, 0.0, None)
+    pb_xfp_boost = df['post_bye_dvp_xfp_adj'] if 'post_bye_dvp_xfp_adj' in df.columns else 0.0
+    df['post_bye_proj_xfp'] = np.clip(df['recent_expected_3wk'] + pb_xfp_boost, 0.0, None)
         
     df['efficiency_gap'] = df['recent_expected_3wk'] - df['recent_actual_3wk']
     

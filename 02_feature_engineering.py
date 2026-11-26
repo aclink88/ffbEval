@@ -6,6 +6,7 @@ Calculates position-specific Expected Fantasy Points and DvP adjustments for QBs
 
 import sys
 import os
+import numpy as np
 import polars as pl
 
 sys.stdout.reconfigure(encoding='utf-8')
@@ -221,6 +222,45 @@ def calculate_dvp_and_schedule_adjustments(df: pl.DataFrame) -> pl.DataFrame:
         pl.coalesce(['next_opp_dvp_total_diff', 'fb_next_opp_dvp_total_diff', pl.lit(0.0)]).alias('next_opp_dvp_total_diff')
     ]).drop(['fb_next_opp_dvp_xfp_diff', 'fb_next_opp_dvp_eff_diff', 'fb_next_opp_dvp_total_diff', 'next_game_opponent'])
     
+    # 6b. Attach Post-Bye Opponent DvP Profile (for teams heading into a BYE at week t+1 and playing at week t+2)
+    if 'post_bye_opponent_team' in df.columns:
+        # Prefer the opponent's updated DvP profile after week t+1 (if they played during our bye week)
+        pb_def_t1 = (
+            def_game.with_columns((pl.col('week') - 1).alias('week'))
+            .select([
+                'season', 'week',
+                pl.col('opponent_team').alias('post_bye_opponent_team'),
+                'position',
+                pl.col('post_opp_dvp_xfp_diff').alias('pb1_dvp_xfp_diff'),
+                pl.col('post_opp_dvp_eff_diff').alias('pb1_dvp_eff_diff'),
+                pl.col('post_opp_dvp_total_diff').alias('pb1_dvp_total_diff')
+            ])
+        )
+        # Fallback to opponent's week t DvP profile if both teams shared the same week t+1 BYE (e.g., GB vs LA)
+        pb_def_t0 = (
+            def_game.select([
+                'season', 'week',
+                pl.col('opponent_team').alias('post_bye_opponent_team'),
+                'position',
+                pl.col('post_opp_dvp_xfp_diff').alias('pb0_dvp_xfp_diff'),
+                pl.col('post_opp_dvp_eff_diff').alias('pb0_dvp_eff_diff'),
+                pl.col('post_opp_dvp_total_diff').alias('pb0_dvp_total_diff')
+            ])
+        )
+        df = df.join(pb_def_t1, on=['season', 'week', 'post_bye_opponent_team', 'position'], how='left')
+        df = df.join(pb_def_t0, on=['season', 'week', 'post_bye_opponent_team', 'position'], how='left')
+        df = df.with_columns([
+            pl.coalesce(['pb1_dvp_xfp_diff', 'pb0_dvp_xfp_diff', pl.lit(0.0)]).alias('post_bye_dvp_xfp_diff'),
+            pl.coalesce(['pb1_dvp_eff_diff', 'pb0_dvp_eff_diff', pl.lit(0.0)]).alias('post_bye_dvp_eff_diff'),
+            pl.coalesce(['pb1_dvp_total_diff', 'pb0_dvp_total_diff', pl.lit(0.0)]).alias('post_bye_dvp_total_diff')
+        ]).drop(['pb1_dvp_xfp_diff', 'pb1_dvp_eff_diff', 'pb1_dvp_total_diff', 'pb0_dvp_xfp_diff', 'pb0_dvp_eff_diff', 'pb0_dvp_total_diff'])
+    else:
+        df = df.with_columns([
+            pl.lit(0.0).alias('post_bye_dvp_xfp_diff'),
+            pl.lit(0.0).alias('post_bye_dvp_eff_diff'),
+            pl.lit(0.0).alias('post_bye_dvp_total_diff')
+        ])
+    
     # 7. Compute Schedule-Adjusted Single-Week Player Metrics
     # Note: Team-level defensive diff is scaled by positional share (~0.45 for RB/WR, ~0.85 for QB, ~0.65 for TE)
     # so we don't over-credit a backup player for the entire team's positional DvP differential.
@@ -236,26 +276,132 @@ def calculate_dvp_and_schedule_adjustments(df: pl.DataFrame) -> pl.DataFrame:
         (pl.col('expected_fantasy_points_ppr') - (pl.col('curr_opp_dvp_xfp_diff') * pl.col('pos_share_scalar'))).alias('sched_adj_xfp'),
         (pl.col('next_opp_dvp_xfp_diff') * pl.col('pos_share_scalar')).alias('next_opp_dvp_xfp_adj'),
         (pl.col('next_opp_dvp_eff_diff') * pl.col('pos_share_scalar')).alias('next_opp_dvp_eff_adj'),
-        (pl.col('next_opp_dvp_total_diff') * pl.col('pos_share_scalar')).alias('next_opp_dvp_total_adj')
+        (pl.col('next_opp_dvp_total_diff') * pl.col('pos_share_scalar')).alias('next_opp_dvp_total_adj'),
+        (pl.col('post_bye_dvp_xfp_diff') * pl.col('pos_share_scalar')).alias('post_bye_dvp_xfp_adj'),
+        (pl.col('post_bye_dvp_eff_diff') * pl.col('pos_share_scalar')).alias('post_bye_dvp_eff_adj'),
+        (pl.col('post_bye_dvp_total_diff') * pl.col('pos_share_scalar')).alias('post_bye_dvp_total_adj')
     ]).drop('pos_share_scalar')
     
     return df
 
 def calculate_bayesian_rolling_metrics(df: pl.DataFrame) -> pl.DataFrame:
+    """
+    Computes Zero-Leakage Starter-Aware Snap-Share Cameo & Injury-Exit Filtered Rolling Metrics:
+    - QBs: When current week is a starter game (offense_pct >= 0.50), excludes prior mop-up/garbage-time
+      cameos (offense_pct < 0.35). When benched (< 0.50 snaps), does not carry forward stale starter games.
+    - RB / WR / TE: Excludes sudden in-game injury-exit rows (offense_pct < 0.20) for established starters
+      whose backward-looking 75th-percentile snap share is >= 0.55.
+    - RB Recency Decay: Applies exponential calendar-week recency weighting (lambda = 0.85) across RBs'
+      last 3 valid games to reflect rapid backfield role shifts; QB/WR/TE retain equal weights across valid games.
+    """
     df = df.sort(['player_id', 'season', 'week'])
     
+    if 'offense_pct' not in df.columns:
+        df = df.with_columns(pl.lit(None, dtype=pl.Float64).alias('offense_pct'))
+    else:
+        df = df.with_columns(pl.col('offense_pct').cast(pl.Float64))
+        
     df = df.with_columns(
         pl.when(pl.col('fantasy_points_ppr') > 0.0).then(1.0).otherwise(0.0).alias('is_active_week')
     )
     
+    pdf = df.to_pandas()
+    n_total = len(pdf)
+    
+    active_cnt = np.zeros(n_total, dtype=np.float64)
+    r3_actual = np.zeros(n_total, dtype=np.float64)
+    r3_exp = np.zeros(n_total, dtype=np.float64)
+    r3_sadj_act = np.zeros(n_total, dtype=np.float64)
+    r3_sadj_xfp = np.zeros(n_total, dtype=np.float64)
+    r3_tgt = np.zeros(n_total, dtype=np.float64)
+    r3_car = np.zeros(n_total, dtype=np.float64)
+    
+    RB_DECAY_LAMBDA = 0.85
+    
+    # Extract numpy arrays once for fast contiguous slicing by (player_id, season)
+    pos_arr = pdf['position'].values
+    wk_arr = pdf['week'].values
+    act_arr = pdf['fantasy_points_ppr'].values.astype(np.float64)
+    exp_arr = pdf['expected_fantasy_points_ppr'].values.astype(np.float64)
+    sadj_act_arr = pdf['sched_adj_actual_ppr'].values.astype(np.float64)
+    sadj_xfp_arr = pdf['sched_adj_xfp'].values.astype(np.float64)
+    tgt_arr = pdf['targets'].values.astype(np.float64)
+    car_arr = pdf['carries'].values.astype(np.float64)
+    att_arr = pdf['attempts'].values.astype(np.float64)
+    snap_arr = pdf['offense_pct'].values.astype(np.float64)
+    is_act_arr = pdf['is_active_week'].values.astype(np.float64)
+    
+    # Identify group boundaries since pdf is sorted by (player_id, season, week)
+    keys = list(zip(pdf['player_id'].values, pdf['season'].values))
+    boundaries = [0]
+    for idx in range(1, n_total):
+        if keys[idx] != keys[idx - 1]:
+            boundaries.append(idx)
+    boundaries.append(n_total)
+    
+    for b_idx in range(len(boundaries) - 1):
+        g_start = boundaries[b_idx]
+        g_end = boundaries[b_idx + 1]
+        g_len = g_end - g_start
+        pos = pos_arr[g_start]
+        
+        for local_i in range(g_len):
+            abs_i = g_start + local_i
+            cur_w = wk_arr[abs_i]
+            cur_snap = snap_arr[abs_i]
+            
+            if pos == 'QB':
+                cur_starter = (not np.isnan(cur_snap) and cur_snap >= 0.50) or (np.isnan(cur_snap) and att_arr[abs_i] >= 15.0)
+                if cur_starter:
+                    valid_abs = [
+                        g_start + j for j in range(local_i + 1)
+                        if (
+                            (not np.isnan(snap_arr[g_start + j]) and snap_arr[g_start + j] >= 0.35)
+                            or (np.isnan(snap_arr[g_start + j]) and att_arr[g_start + j] >= 10.0)
+                        )
+                    ][-3:]
+                    if not valid_abs:
+                        valid_abs = [abs_i]
+                else:
+                    # Benched QB / backup mop-up appearance: do not carry forward stale starter games
+                    valid_abs = [abs_i]
+            else:
+                # Strictly backward-looking 75th-percentile snap share up to week i (zero future leakage)
+                snaps_so_far = snap_arr[g_start:abs_i + 1]
+                valid_snaps = snaps_so_far[~np.isnan(snaps_so_far)]
+                typical_snap = float(np.percentile(valid_snaps, 75)) if len(valid_snaps) > 0 else 0.50
+                
+                valid_abs = []
+                for j in range(local_i + 1):
+                    idx_j = g_start + j
+                    sp_j = snap_arr[idx_j]
+                    is_injury_exit = (typical_snap >= 0.55) and (not np.isnan(sp_j)) and (sp_j < 0.20)
+                    if not is_injury_exit:
+                        valid_abs.append(idx_j)
+                valid_abs = valid_abs[-3:] if valid_abs else [abs_i]
+            
+            if pos == 'RB':
+                wts = np.array([RB_DECAY_LAMBDA ** (cur_w - wk_arr[idx_j]) for idx_j in valid_abs], dtype=np.float64)
+            else:
+                wts = np.ones(len(valid_abs), dtype=np.float64)
+            wts_sum = wts.sum()
+            
+            active_cnt[abs_i] = float(np.sum(is_act_arr[valid_abs]))
+            r3_actual[abs_i] = float(np.dot(act_arr[valid_abs], wts) / wts_sum)
+            r3_exp[abs_i] = float(np.dot(exp_arr[valid_abs], wts) / wts_sum)
+            r3_sadj_act[abs_i] = float(np.dot(sadj_act_arr[valid_abs], wts) / wts_sum)
+            r3_sadj_xfp[abs_i] = float(np.dot(sadj_xfp_arr[valid_abs], wts) / wts_sum)
+            r3_tgt[abs_i] = float(np.dot(tgt_arr[valid_abs], wts) / wts_sum)
+            r3_car[abs_i] = float(np.dot(car_arr[valid_abs], wts) / wts_sum)
+            
     df = df.with_columns([
-        pl.col('is_active_week').rolling_sum(window_size=3, min_samples=1).over(['player_id', 'season']).alias('active_weeks_count'),
-        pl.col('fantasy_points_ppr').rolling_mean(window_size=3, min_samples=1).over(['player_id', 'season']).alias('roll3_actual_ppr'),
-        pl.col('expected_fantasy_points_ppr').rolling_mean(window_size=3, min_samples=1).over(['player_id', 'season']).alias('roll3_expected_ppr'),
-        pl.col('sched_adj_actual_ppr').rolling_mean(window_size=3, min_samples=1).over(['player_id', 'season']).alias('roll3_sched_adj_actual_ppr'),
-        pl.col('sched_adj_xfp').rolling_mean(window_size=3, min_samples=1).over(['player_id', 'season']).alias('roll3_sched_adj_xfp'),
-        pl.col('targets').rolling_mean(window_size=3, min_samples=1).over(['player_id', 'season']).alias('roll3_targets'),
-        pl.col('carries').rolling_mean(window_size=3, min_samples=1).over(['player_id', 'season']).alias('roll3_carries')
+        pl.Series('active_weeks_count', active_cnt),
+        pl.Series('roll3_actual_ppr', r3_actual),
+        pl.Series('roll3_expected_ppr', r3_exp),
+        pl.Series('roll3_sched_adj_actual_ppr', r3_sadj_act),
+        pl.Series('roll3_sched_adj_xfp', r3_sadj_xfp),
+        pl.Series('roll3_targets', r3_tgt),
+        pl.Series('roll3_carries', r3_car)
     ])
     
     # Bayesian Credibility Weight calculation
